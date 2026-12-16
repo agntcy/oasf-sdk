@@ -6,15 +6,12 @@ package translator
 import (
 	"archive/tar"
 	"bytes"
-	"cmp"
 	"compress/gzip"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"path"
-	"slices"
 	"strings"
 
 	recordutil "github.com/agntcy/oasf-sdk/pkg/record"
@@ -28,12 +25,6 @@ const (
 	maxSkillArchiveUncompressed = 50 * 1024 * 1024 // 50 MiB
 )
 
-type archiveEntry struct {
-	path string
-	typ  string
-	hash string
-}
-
 // SkillBundleToRecord converts SKILL.md content and a skill archive into an OASF record.
 // The input must include:
 //   - skillMarkdown: SKILL.md content (required)
@@ -41,7 +32,7 @@ type archiveEntry struct {
 //
 // The archive is stored in module.artifact with media type application/agent-skills+gzip.
 // The frontmatter is stored in module.data.skill_manifest.
-// Non-entrypoint files are indexed in module.data.artifacts when present in the archive.
+// The archive is validated but its files are not indexed in module.data.
 func SkillBundleToRecord(skillData *structpb.Struct, opts ...TranslatorOption) (*structpb.Struct, error) {
 	content, err := extractSkillMarkdown(skillData)
 	if err != nil {
@@ -53,15 +44,16 @@ func SkillBundleToRecord(skillData *structpb.Struct, opts ...TranslatorOption) (
 		return nil, err
 	}
 
-	entries, err := getArchiveEntries(archive)
-	if err != nil {
+	if err := validateSkillArchive(archive); err != nil {
 		return nil, fmt.Errorf("invalid skill archive: %w", err)
 	}
 
-	return skillToRecord(content, archive, agentSkillsBundleMediaType, entries, opts...)
+	return skillToRecord(content, archive, agentSkillsBundleMediaType, opts...)
 }
 
 // RecordToSkillBundle returns the .gzip bytes from a application/agent-skills+gzip record.
+// A bundle that is only linked (artifact.urls) returns an error wrapping ErrArtifactNotEmbedded;
+// resolve the link and call again with artifact.data set.
 func RecordToSkillBundle(record *structpb.Struct) ([]byte, error) {
 	if record == nil {
 		return nil, errors.New("record is nil")
@@ -77,9 +69,9 @@ func RecordToSkillBundle(record *structpb.Struct) ([]byte, error) {
 		return nil, fmt.Errorf("not a skill bundle: %q", mediaType)
 	}
 
-	raw := artifactDataBytes(moduleStruct)
-	if len(raw) == 0 {
-		return nil, errors.New("bundle artifact data is missing or invalid")
+	raw, _, err := artifactDataBytes(moduleStruct)
+	if err != nil {
+		return nil, err
 	}
 
 	return raw, nil
@@ -130,10 +122,12 @@ func extractSkillArchive(skillData *structpb.Struct) ([]byte, error) {
 	return archive, nil
 }
 
-func getArchiveEntries(archive []byte) ([]archiveEntry, error) {
+// validateSkillArchive checks that the archive is a readable tar.gz within the size limits,
+// has safe paths and contains SKILL.md.
+func validateSkillArchive(archive []byte) error {
 	reader, closeReader, err := newTarGzReader(archive)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	defer func() { _ = closeReader() }()
@@ -147,19 +141,19 @@ func getArchiveEntries(archive []byte) ([]archiveEntry, error) {
 		}
 
 		if err != nil {
-			return nil, fmt.Errorf("read tar entry: %w", err)
+			return fmt.Errorf("read tar entry: %w", err)
 		}
 
 		if err := builder.addEntry(reader, header); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
 	if !builder.foundSkillFile {
-		return nil, fmt.Errorf("archive must contain %q", skillFile)
+		return fmt.Errorf("archive must contain %q", skillFile)
 	}
 
-	return builder.entries, nil
+	return nil
 }
 
 func newTarGzReader(archive []byte) (*tar.Reader, func() error, error) {
@@ -172,7 +166,6 @@ func newTarGzReader(archive []byte) (*tar.Reader, func() error, error) {
 }
 
 type archiveIndexBuilder struct {
-	entries           []archiveEntry
 	foundSkillFile    bool
 	uncompressedBytes int64
 	fileCount         int
@@ -196,20 +189,9 @@ func (b *archiveIndexBuilder) addEntry(reader *tar.Reader, header *tar.Header) e
 		return fmt.Errorf("invalid size for %q: %w", entryPath, err)
 	}
 
-	if entryPath == skillFile {
-		if _, err := io.CopyN(io.Discard, reader, header.Size); err != nil {
-			return fmt.Errorf("read %q: %w", entryPath, err)
-		}
-
-		return nil
+	if _, err := io.CopyN(io.Discard, reader, header.Size); err != nil {
+		return fmt.Errorf("read %q: %w", entryPath, err)
 	}
-
-	entry, err := readArchiveEntry(reader, header, entryPath)
-	if err != nil {
-		return err
-	}
-
-	b.entries = append(b.entries, entry)
 
 	return nil
 }
@@ -232,27 +214,6 @@ func (b *archiveIndexBuilder) checkLimits(size int64) error {
 	return nil
 }
 
-func readArchiveEntry(reader *tar.Reader, header *tar.Header, entryPath string) (archiveEntry, error) {
-	limitReader := io.LimitReader(reader, header.Size)
-
-	payload, err := io.ReadAll(limitReader)
-	if err != nil {
-		return archiveEntry{}, fmt.Errorf("read %q: %w", entryPath, err)
-	}
-
-	if int64(len(payload)) != header.Size {
-		return archiveEntry{}, fmt.Errorf("truncated payload for %q", entryPath)
-	}
-
-	sum := sha256.Sum256(payload)
-
-	return archiveEntry{
-		path: entryPath,
-		typ:  classifySkillArtifactPath(entryPath),
-		hash: fmt.Sprintf("sha256:%x", sum),
-	}, nil
-}
-
 func cleanPath(name string) (string, error) {
 	clean := path.Clean(strings.ReplaceAll(name, "\\", "/"))
 	clean = strings.TrimPrefix(clean, "./")
@@ -266,49 +227,4 @@ func cleanPath(name string) (string, error) {
 	}
 
 	return clean, nil
-}
-
-func classifySkillArtifactPath(entryPath string) string {
-	switch {
-	case strings.HasPrefix(entryPath, "scripts/"):
-		return "script"
-	case strings.HasPrefix(entryPath, "references/"):
-		return "reference"
-	case strings.HasPrefix(entryPath, "assets/"):
-		return "asset"
-	case strings.HasPrefix(entryPath, "templates/"), strings.HasPrefix(entryPath, "template/"):
-		return "template"
-	case strings.HasPrefix(entryPath, "workflows/"):
-		return "workflow"
-	default:
-		return "other"
-	}
-}
-
-func buildArtifactsListValue(entries []archiveEntry) *structpb.Value {
-	sorted := slices.Clone(entries)
-	slices.SortFunc(sorted, func(a, b archiveEntry) int {
-		return cmp.Compare(a.path, b.path)
-	})
-
-	values := make([]*structpb.Value, 0, len(sorted))
-
-	for _, entry := range sorted {
-		fields := map[string]*structpb.Value{
-			"path": {Kind: &structpb.Value_StringValue{StringValue: entry.path}},
-			"type": {Kind: &structpb.Value_StringValue{StringValue: entry.typ}},
-		}
-
-		if entry.hash != "" {
-			fields["artifact_hash"] = &structpb.Value{Kind: &structpb.Value_StringValue{StringValue: entry.hash}}
-		}
-
-		values = append(values, &structpb.Value{
-			Kind: &structpb.Value_StructValue{StructValue: &structpb.Struct{Fields: fields}},
-		})
-	}
-
-	return &structpb.Value{
-		Kind: &structpb.Value_ListValue{ListValue: &structpb.ListValue{Values: values}},
-	}
 }

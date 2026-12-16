@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 
+	recordutil "github.com/agntcy/oasf-sdk/pkg/record"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -93,7 +95,7 @@ func TestSkillBundleToRecord(t *testing.T) {
 		t.Errorf("Expected record name bundled-skill, got %q", fields["name"].GetStringValue())
 	}
 
-	found, module := findAgentSkillsModule(record)
+	found, module := recordutil.GetModule(record, AgentSkillsModuleName)
 	if !found || module == nil {
 		t.Fatalf("Expected agentskills module in record")
 	}
@@ -105,18 +107,18 @@ func TestSkillBundleToRecord(t *testing.T) {
 		t.Errorf("Expected bundle media type %q, got %q", agentSkillsBundleMediaType, artifact.GetFields()["media_type"].GetStringValue())
 	}
 
-	raw := artifactDataBytes(module)
+	raw, _, err := artifactDataBytes(module)
+	if err != nil {
+		t.Fatalf("artifactDataBytes() error: %v", err)
+	}
+
 	if !bytes.Equal(raw, archive) {
 		t.Fatalf("Expected artifact payload to match input archive")
 	}
 
-	artifacts := moduleData.GetFields()["artifacts"].GetListValue().GetValues()
-	if len(artifacts) != 2 {
-		t.Fatalf("Expected 2 indexed artifacts, got %d", len(artifacts))
+	if _, ok := moduleData.GetFields()["artifacts"]; ok {
+		t.Errorf("Expected module data to have no artifacts key")
 	}
-
-	assertArtifactEntry(t, artifacts[0], "references/extra.md", "reference")
-	assertArtifactEntry(t, artifacts[1], "scripts/run.sh", "script")
 }
 
 func TestSkillBundleToRecordMissingArchive(t *testing.T) {
@@ -216,6 +218,15 @@ func TestRecordToSkillBundle(t *testing.T) {
 	}
 }
 
+func TestRecordToSkillBundleLinkedOnly(t *testing.T) {
+	record := buildAgentSkillsRecord(t, map[string]any{"name": "bundled-skill", "description": "Skill with supporting files."})
+	setSkillArtifact(t, record, map[string]any{"media_type": agentSkillsBundleMediaType, "urls": []any{"https://example.com/skills/bundle.tar.gz"}})
+
+	if _, err := RecordToSkillBundle(record); !errors.Is(err, ErrArtifactNotEmbedded) {
+		t.Fatalf("RecordToSkillBundle() error = %v, want ErrArtifactNotEmbedded", err)
+	}
+}
+
 func TestSkillBundleToRecordArtifactDigestMatchesPayload(t *testing.T) {
 	archive := getSkillArchive(t, map[string]string{"SKILL.md": bundleSkillMarkdown})
 
@@ -226,7 +237,7 @@ func TestSkillBundleToRecordArtifactDigestMatchesPayload(t *testing.T) {
 		t.Fatalf("SkillBundleToRecord() error: %v", err)
 	}
 
-	_, module := findAgentSkillsModule(record)
+	_, module := recordutil.GetModule(record, AgentSkillsModuleName)
 	artifact := module.GetFields()["artifact"].GetStructValue()
 
 	encoded := artifact.GetFields()["data"].GetStringValue()
@@ -286,27 +297,5 @@ func TestCleanPath(t *testing.T) {
 				t.Errorf("sanitizeArchivePath(%q) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
-	}
-}
-
-func assertArtifactEntry(t *testing.T, value *structpb.Value, wantPath, wantType string) {
-	t.Helper()
-
-	entry := value.GetStructValue()
-	if entry == nil {
-		t.Fatalf("Expected artifact entry struct")
-	}
-
-	fields := entry.GetFields()
-	if fields["path"].GetStringValue() != wantPath {
-		t.Errorf("Expected artifact path %q, got %q", wantPath, fields["path"].GetStringValue())
-	}
-
-	if fields["type"].GetStringValue() != wantType {
-		t.Errorf("Expected artifact type %q, got %q", wantType, fields["type"].GetStringValue())
-	}
-
-	if !strings.HasPrefix(fields["artifact_hash"].GetStringValue(), "sha256:") {
-		t.Errorf("Expected sha256 artifact_hash, got %q", fields["artifact_hash"].GetStringValue())
 	}
 }

@@ -4,9 +4,12 @@
 package translator
 
 import (
+	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 
+	recordutil "github.com/agntcy/oasf-sdk/pkg/record"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -100,6 +103,70 @@ func TestRecordToSkillMarkdown(t *testing.T) {
 	}
 }
 
+// setSkillArtifact sets module.artifact on the record's agentskills module.
+func setSkillArtifact(t *testing.T, record *structpb.Struct, artifact map[string]any) {
+	t.Helper()
+
+	value, err := structpb.NewValue(artifact)
+	if err != nil {
+		t.Fatalf("Failed to build artifact: %v", err)
+	}
+
+	_, module := recordutil.GetModule(record, AgentSkillsModuleName)
+	module.Fields["artifact"] = value
+}
+
+func TestRecordToSkillMarkdownArtifactIsTheOnlySource(t *testing.T) {
+	skillMD := "---\nname: from-artifact\ndescription: Embedded skill.\n---\n# Body only in the artifact\n"
+
+	// The record also has a skill_manifest, which is read only when the module has no artifact.
+	manifest := map[string]any{"name": "from-manifest", "description": "Rebuilt from the manifest."}
+
+	tests := []struct {
+		name       string
+		artifact   map[string]any
+		want       string // the SKILL.md, or "" when RecordToSkillMarkdown fails
+		wantLinked bool   // the error wraps ErrArtifactNotEmbedded
+	}{
+		{
+			name:     "embedded artifact",
+			artifact: map[string]any{"media_type": agentSkillsMediaType, "data": base64.StdEncoding.EncodeToString([]byte(skillMD))},
+			want:     skillMD,
+		},
+		{
+			name:       "linked-only artifact never rebuilds from skill_manifest",
+			artifact:   map[string]any{"media_type": agentSkillsMediaType, "urls": []any{"https://example.com/skills/SKILL.md"}},
+			wantLinked: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			record := buildAgentSkillsRecord(t, manifest)
+			setSkillArtifact(t, record, tt.artifact)
+
+			markdown, err := RecordToSkillMarkdown(record)
+			if markdown != tt.want || errors.Is(err, ErrArtifactNotEmbedded) != tt.wantLinked {
+				t.Errorf("RecordToSkillMarkdown() = %q, %v; want %q, linked %v", markdown, err, tt.want, tt.wantLinked)
+			}
+		})
+	}
+}
+
+func TestRecordToSkillMarkdownManifestOnlyBeforeSchema120(t *testing.T) {
+	// A module without an artifact is rebuilt from skill_manifest only in records before schema 1.2.0.
+	for _, version := range []string{"1.2.0-dev", "1.2.0", ""} {
+		t.Run("schema "+version, func(t *testing.T) {
+			record := buildAgentSkillsRecord(t, map[string]any{"name": "from-manifest", "description": "Rebuilt."})
+			record.GetFields()["schema_version"] = structpb.NewStringValue(version)
+
+			if md, err := RecordToSkillMarkdown(record); err == nil {
+				t.Fatalf("expected an error, got %q", md)
+			}
+		})
+	}
+}
+
 func TestRecordToSkillMarkdownMissingDescription(t *testing.T) {
 	record := buildAgentSkillsRecord(t, map[string]any{
 		"name": "missing-description",
@@ -180,7 +247,7 @@ func assertSkillRecord(t *testing.T, record *structpb.Struct) {
 func assertSkillModule(t *testing.T, record *structpb.Struct) {
 	t.Helper()
 
-	found, module := findAgentSkillsModule(record)
+	found, module := recordutil.GetModule(record, AgentSkillsModuleName)
 	if !found || module == nil {
 		t.Fatalf("Expected agentskills module %q in record", AgentSkillsModuleName)
 	}
@@ -235,7 +302,7 @@ func TestSkillMarkdownToRecordVersionFallback(t *testing.T) {
 		t.Errorf("Expected default version %q, got %q", defaultVersion, record.GetFields()["version"].GetStringValue())
 	}
 
-	_, module := findAgentSkillsModule(record)
+	_, module := recordutil.GetModule(record, AgentSkillsModuleName)
 	moduleData := module.GetFields()["data"].GetStructValue()
 
 	manifest := moduleData.GetFields()["skill_manifest"].GetStructValue()
@@ -330,7 +397,7 @@ metadata:
 		t.Errorf("Expected WithRecordVersion to take precedence, got %q", record.GetFields()["version"].GetStringValue())
 	}
 
-	_, module := findAgentSkillsModule(record)
+	_, module := recordutil.GetModule(record, AgentSkillsModuleName)
 	moduleData := module.GetFields()["data"].GetStructValue()
 
 	manifest := moduleData.GetFields()["skill_manifest"].GetStructValue()
@@ -377,7 +444,7 @@ description: >-
 		t.Errorf("description mismatch\ngot:  %q\nwant: %q", got, want)
 	}
 
-	_, module := findAgentSkillsModule(record)
+	_, module := recordutil.GetModule(record, AgentSkillsModuleName)
 
 	manifest := module.GetFields()["data"].GetStructValue().GetFields()["skill_manifest"].GetStructValue()
 	if manifest.GetFields()["description"].GetStringValue() != want {
@@ -520,25 +587,4 @@ func TestSkillMarkdownToRecordMissingWrapper(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Expected error for missing 'skillMarkdown' key")
 	}
-}
-
-// findAgentSkillsModule is a test helper to locate the agentskills module in a record.
-func findAgentSkillsModule(record *structpb.Struct) (bool, *structpb.Struct) {
-	modulesVal, ok := record.GetFields()["modules"]
-	if !ok {
-		return false, nil
-	}
-
-	for _, modVal := range modulesVal.GetListValue().GetValues() {
-		mod := modVal.GetStructValue()
-		if mod == nil {
-			continue
-		}
-
-		if mod.GetFields()["name"].GetStringValue() == AgentSkillsModuleName {
-			return true, mod
-		}
-	}
-
-	return false, nil
 }

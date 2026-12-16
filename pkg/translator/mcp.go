@@ -673,6 +673,11 @@ func convertRemoteToConnection(remoteMap map[string]any) *structpb.Struct {
 // MCPToRecord translates an MCP Registry server.json into an OASF-compliant record format.
 // Generates records using the specified schema version (via WithVersion option) or the default schema version.
 // The version must be 1.x.x format.
+//
+// The server.json is stored in module.artifact. From schema version 1.2.0 (prereleases such as 1.2.0-dev
+// included) it lives only there, typed as AI Catalog does (an MCP Server Card when its $schema says so,
+// otherwise a registry server.json), and module.data only indexes it; earlier versions also keep an inline
+// copy in module.data.mcp_data.
 func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.Struct, error) { //nolint:gocognit,cyclop,maintidx
 	// Extract the server from the input data
 	mcpServerVal, ok := mcpData.GetFields()["server"]
@@ -768,6 +773,14 @@ func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 		return nil, errors.New("no packages or remotes found in MCP server data")
 	}
 
+	schemaVersion, err := resolveSchemaVersion(options)
+	if err != nil {
+		return nil, err
+	}
+
+	// From 1.2.0 the server.json lives only in the module artifact, and the module data only indexes it.
+	artifactOnly := schemaVersion.GreaterThanEqual(artifactOnlySince)
+
 	// Create a copy of mcpServerStruct without $schema field
 	mcpDataWithoutSchema := &structpb.Struct{
 		Fields: make(map[string]*structpb.Value),
@@ -779,7 +792,7 @@ func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 		}
 	}
 
-	// Create mcp_data structure with the entire server.json stored in mcp_data field (without $schema)
+	// Create mcp_data structure ({name, connections} from 1.2.0); before 1.2.0 it also stores the entire server.json in the mcp_data field (without $schema)
 	mcpDataFields := map[string]*structpb.Value{
 		"name": {
 			Kind: &structpb.Value_StringValue{StringValue: serverName},
@@ -789,12 +802,14 @@ func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 				ListValue: &structpb.ListValue{Values: connections},
 			},
 		},
-		"mcp_data": {
-			Kind: &structpb.Value_StructValue{StructValue: mcpDataWithoutSchema},
-		},
 	}
 
-	if serverDescription != "" {
+	if !artifactOnly {
+		mcpDataFields["mcp_data"] = structpb.NewStructValue(mcpDataWithoutSchema)
+	}
+
+	// From 1.2.0 the description is dropped: it duplicates the record description.
+	if !artifactOnly && serverDescription != "" {
 		mcpDataFields["description"] = &structpb.Value{
 			Kind: &structpb.Value_StringValue{StringValue: serverDescription},
 		}
@@ -812,13 +827,19 @@ func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 		},
 	}
 
-	if rawMCP, err := json.Marshal(mcpDataWithoutSchema.AsMap()); err == nil {
-		if artifactStruct := buildArtifactDescriptor(rawMCP, mcpMediaType); artifactStruct != nil {
-			mcpModuleFields["artifact"] = &structpb.Value{
-				Kind: &structpb.Value_StructValue{StructValue: artifactStruct},
-			}
-		}
+	// From 1.2.0 the artifact is the only copy of the server.json, so keep it exactly as given ($schema included),
+	// with AI Catalog's media type for it.
+	artifactSource, artifactMediaType := mcpDataWithoutSchema, mcpMediaType
+	if artifactOnly {
+		artifactSource, artifactMediaType = mcpServerStruct, mcpArtifactMediaType(mcpServerStruct)
 	}
+
+	rawMCP, err := json.Marshal(artifactSource.AsMap())
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal MCP server.json: %w", err)
+	}
+
+	mcpModuleFields["artifact"] = structpb.NewStructValue(buildArtifactDescriptor(rawMCP, artifactMediaType))
 
 	// Create the MCP module with schema-compliant data
 	mcpModule := &structpb.Struct{
@@ -834,20 +855,6 @@ func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 		},
 	}
 
-	var targetVersion string
-
-	if options.version != "" {
-		targetVersion = options.version
-
-		// Validate provided version
-		if err := validateMajorVersion(targetVersion); err != nil {
-			return nil, err
-		}
-	} else {
-		// Use hardcoded default version
-		targetVersion = DefaultSchemaVersion
-	}
-
 	// Create OASF-compliant record with all required fields
 	record := &structpb.Struct{
 		Fields: map[string]*structpb.Value{
@@ -855,7 +862,7 @@ func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 				Kind: &structpb.Value_StringValue{StringValue: serverName},
 			},
 			"schema_version": {
-				Kind: &structpb.Value_StringValue{StringValue: targetVersion},
+				Kind: &structpb.Value_StringValue{StringValue: schemaVersion.Original()},
 			},
 			"version": {
 				Kind: &structpb.Value_StringValue{StringValue: serverVersion},
@@ -941,4 +948,19 @@ func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 	return record, nil
 }
 
-const mcpMediaType = "application/json"
+const (
+	mcpMediaType = "application/json"
+	// mcpServerCardMediaType is AI Catalog's type for an MCP Server Card (SEP-2127), a static discovery
+	// document for a connectable server. A registry server.json, a package descriptor, is MCPCatalogMediaType.
+	mcpServerCardMediaType = "application/mcp-server-card+json"
+)
+
+// mcpArtifactMediaType is AI Catalog's type for an MCP server document: a Server Card when its $schema
+// names the server-card schema, otherwise a registry server.json. The two share name, version and remotes.
+func mcpArtifactMediaType(server *structpb.Struct) string {
+	if strings.Contains(server.GetFields()["$schema"].GetStringValue(), "server-card") {
+		return mcpServerCardMediaType
+	}
+
+	return MCPCatalogMediaType
+}
