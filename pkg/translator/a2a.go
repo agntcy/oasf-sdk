@@ -4,7 +4,6 @@
 package translator
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -192,9 +191,9 @@ func A2AToRecord(a2aData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 		},
 	}
 
-	raw, err := json.Marshal(A2ACardStruct.AsMap())
+	raw, err := artifactPayload(A2ACardStruct, options.artifactBytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal A2A card: %w", err)
+		return nil, fmt.Errorf("A2A card artifact: %w", err)
 	}
 
 	A2AModuleFields["artifact"] = structpb.NewStructValue(buildArtifactDescriptor(raw, artifactMediaType))

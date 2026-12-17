@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Translator**: `WithArtifactBytes(raw)` makes `A2AToRecord` and `MCPToRecord` embed raw, the JSON the card or server was parsed from, as the module artifact instead of an encoding of the parsed value, so the artifact's digest and size are those of the published bytes. raw must decode to the translated card or server object, or the call returns an error wrapping `ErrArtifactBytesMismatch` (#198)
+
 ## [v1.4.0] - 2026-12-17
 
 ### Added
