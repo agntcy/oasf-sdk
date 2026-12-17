@@ -4,7 +4,6 @@
 package translator
 
 import (
-	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -130,12 +129,12 @@ func TestRecordToSkillMarkdownArtifactIsTheOnlySource(t *testing.T) {
 	}{
 		{
 			name:     "embedded artifact",
-			artifact: map[string]any{"media_type": agentSkillsMediaType, "data": base64.StdEncoding.EncodeToString([]byte(skillMD))},
+			artifact: withFields(embeddedArtifact(skillMD), map[string]any{"media_type": agentSkillsMediaType}),
 			want:     skillMD,
 		},
 		{
 			name:       "linked-only artifact never rebuilds from skill_manifest",
-			artifact:   map[string]any{"media_type": agentSkillsMediaType, "urls": []any{"https://example.com/skills/SKILL.md"}},
+			artifact:   map[string]any{"media_type": agentSkillsMediaType, "urls": []any{"https://example.com/skills/SKILL.md"}, "digest": testDigest},
 			wantLinked: true,
 		},
 	}

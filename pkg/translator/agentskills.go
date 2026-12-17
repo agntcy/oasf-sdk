@@ -36,7 +36,8 @@ const (
 // If the module has an artifact, the SKILL.md comes only from it: the original SKILL.md
 // (including its body) is decoded from artifact.data and returned directly. An artifact
 // that only links the SKILL.md (artifact.urls) returns an error wrapping
-// ErrArtifactNotEmbedded; resolve the link and call again with artifact.data set.
+// ErrArtifactNotEmbedded; resolve the link, check the bytes with descriptor.Verify, and call
+// again with artifact.data set.
 // Only a record before schema 1.2.0 whose module has no artifact gets a SKILL.md
 // reconstructed from the stored manifest (frontmatter only, no body). From 1.2.0 a
 // module without an artifact returns an error.

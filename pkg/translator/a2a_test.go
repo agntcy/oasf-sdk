@@ -4,8 +4,10 @@
 package translator_test
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -416,9 +418,14 @@ func TestA2AToRecord_SchemaVersions(t *testing.T) {
 
 func TestRecordToA2A_ArtifactIsTheOnlyCardSource(t *testing.T) {
 	embed := func(payload string) map[string]any {
-		return map[string]any{"data": base64.StdEncoding.EncodeToString([]byte(payload))}
+		return map[string]any{
+			"data":   base64.StdEncoding.EncodeToString([]byte(payload)),
+			"digest": fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(payload))),
+			"size":   len(payload),
+		}
 	}
 	urls := []any{"https://example.com/agent-card.json"}
+	linkedDigest := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 	// Every module also has a legacy card_data, which RecordToA2A never reads when the
 	// module has an artifact. RecordToA2A does not read schema_version.
@@ -429,8 +436,8 @@ func TestRecordToA2A_ArtifactIsTheOnlyCardSource(t *testing.T) {
 		wantLinked bool   // the error wraps ErrArtifactNotEmbedded
 	}{
 		{name: "embedded data wins over card_data", artifact: embed(`{"name":"from-data"}`), wantName: "from-data"},
-		{name: "embedded json wins over urls", artifact: map[string]any{"json": map[string]any{"name": "from-json"}, "urls": urls}, wantName: "from-json"},
-		{name: "linked-only artifact never falls back to card_data", artifact: map[string]any{"urls": urls}, wantLinked: true},
+		{name: "embedded json wins over urls", artifact: map[string]any{"json": map[string]any{"name": "from-json"}, "urls": urls, "digest": linkedDigest}, wantName: "from-json"},
+		{name: "linked-only artifact never falls back to card_data", artifact: map[string]any{"urls": urls, "digest": linkedDigest}, wantLinked: true},
 		{name: "null payload is an error, not an empty card", artifact: embed("null")},
 		{name: "non-object payload is an error", artifact: embed(`["card"]`)},
 	}

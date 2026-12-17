@@ -53,7 +53,8 @@ func SkillBundleToRecord(skillData *structpb.Struct, opts ...TranslatorOption) (
 
 // RecordToSkillBundle returns the .gzip bytes from a application/agent-skills+gzip record.
 // A bundle that is only linked (artifact.urls) returns an error wrapping ErrArtifactNotEmbedded;
-// resolve the link and call again with artifact.data set.
+// resolve the link, check the bytes with descriptor.Verify, and call again with
+// artifact.data set.
 func RecordToSkillBundle(record *structpb.Struct) ([]byte, error) {
 	if record == nil {
 		return nil, errors.New("record is nil")

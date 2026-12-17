@@ -24,7 +24,8 @@ import (
 //     artifact.data holds the base64-encoded original card JSON (lossless round-trip),
 //     or artifact.json holds the card as a JSON object.
 //     An artifact that only links the card (artifact.urls) returns an error wrapping
-//     ErrArtifactNotEmbedded; resolve the link and call again with artifact.data set.
+//     ErrArtifactNotEmbedded; resolve the link, check the bytes with descriptor.Verify,
+//     and call again with artifact.data set.
 //  2. module.data.card_data – only for records before schema 1.2.0 whose module has no artifact.
 //     From 1.2.0 a module without an artifact returns an error.
 func RecordToA2A(record *structpb.Struct) (*structpb.Struct, error) {

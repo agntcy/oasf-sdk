@@ -7,9 +7,9 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 
+	typesv1 "buf.build/gen/go/agntcy/oasf/protocolbuffers/go/agntcy/oasf/types/v1"
 	"github.com/Masterminds/semver/v3"
 	"github.com/agntcy/oasf-sdk/pkg/descriptor"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -54,8 +54,9 @@ func legacyPayloadInData(record *structpb.Struct) bool {
 
 // ErrArtifactNotEmbedded is returned, wrapped with the module name, when a module's
 // artifact links its payload (artifact.urls) without embedding it (artifact.data or
-// artifact.json). Resolve the link, then call again with the payload base64-encoded
-// in artifact.data. It is descriptor.ErrNotEmbedded.
+// artifact.json). Resolve the link, check the bytes with descriptor.Verify, then call
+// again with them base64-encoded in artifact.data. Translators validate the artifact
+// but do not check its data against the digest. It is descriptor.ErrNotEmbedded.
 var ErrArtifactNotEmbedded = descriptor.ErrNotEmbedded
 
 // TranslatorOption is a function that configures translator options.
@@ -161,9 +162,10 @@ func buildArtifactDescriptor(payload []byte, mediaType string) *structpb.Struct 
 //
 // Only a module without an artifact (a legacy record) reports false; callers may then
 // fall back to module.data. When the module has an artifact, the payload comes only
-// from it: an artifact that only links its payload (artifact.urls) returns an error
-// wrapping ErrArtifactNotEmbedded, and an artifact that neither embeds nor links its
-// payload, or whose data is not valid base64, returns an error.
+// from it, read with descriptor.Payload, which validates the artifact without checking
+// its data against the digest: an artifact that only links its payload (artifact.urls)
+// returns an error wrapping ErrArtifactNotEmbedded, and an invalid one an error wrapping
+// descriptor.ErrNoPayload or descriptor.ErrUnsupportedDigest.
 func artifactDataBytes(moduleStruct *structpb.Struct) ([]byte, bool, error) {
 	artifact := moduleStruct.GetFields()["artifact"].GetStructValue()
 	if artifact == nil {
@@ -171,32 +173,33 @@ func artifactDataBytes(moduleStruct *structpb.Struct) ([]byte, bool, error) {
 	}
 
 	moduleName := moduleStruct.GetFields()["name"].GetStringValue()
-	fields := artifact.GetFields()
 
-	if encoded := fields["data"].GetStringValue(); encoded != "" {
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil {
-			return nil, true, fmt.Errorf("module %q: failed to decode artifact data: %w", moduleName, err)
-		}
-
-		return decoded, true, nil
+	desc, err := artifactDescriptor(artifact)
+	if err != nil {
+		return nil, true, fmt.Errorf("module %q: %w", moduleName, err)
 	}
 
-	// A missing or null artifact.json embeds nothing.
-	if payload := fields["json"].AsInterface(); payload != nil {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return nil, true, fmt.Errorf("module %q: failed to encode artifact json: %w", moduleName, err)
-		}
-
-		return raw, true, nil
+	payload, err := descriptor.Payload(desc)
+	if err != nil {
+		return nil, true, fmt.Errorf("module %q: %w", moduleName, err)
 	}
 
-	if len(fields["urls"].GetListValue().GetValues()) > 0 {
-		return nil, true, fmt.Errorf("module %q: %w", moduleName, ErrArtifactNotEmbedded)
+	return payload, true, nil
+}
+
+// artifactDescriptor reads a module.artifact struct as an OASF descriptor.
+func artifactDescriptor(artifact *structpb.Struct) (*typesv1.Descriptor, error) {
+	raw, err := protojson.Marshal(artifact)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode artifact: %w", err)
 	}
 
-	return nil, true, fmt.Errorf("module %q: artifact has neither data, json nor urls", moduleName)
+	desc := &typesv1.Descriptor{}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, desc); err != nil {
+		return nil, fmt.Errorf("invalid artifact: %w", err)
+	}
+
+	return desc, nil
 }
 
 // structFromArtifactData decodes the module's artifact payload, which must be a JSON object.

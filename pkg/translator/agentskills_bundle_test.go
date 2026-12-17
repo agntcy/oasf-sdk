@@ -220,7 +220,7 @@ func TestRecordToSkillBundle(t *testing.T) {
 
 func TestRecordToSkillBundleLinkedOnly(t *testing.T) {
 	record := buildAgentSkillsRecord(t, map[string]any{"name": "bundled-skill", "description": "Skill with supporting files."})
-	setSkillArtifact(t, record, map[string]any{"media_type": agentSkillsBundleMediaType, "urls": []any{"https://example.com/skills/bundle.tar.gz"}})
+	setSkillArtifact(t, record, map[string]any{"media_type": agentSkillsBundleMediaType, "urls": []any{"https://example.com/skills/bundle.tar.gz"}, "digest": testDigest})
 
 	if _, err := RecordToSkillBundle(record); !errors.Is(err, ErrArtifactNotEmbedded) {
 		t.Fatalf("RecordToSkillBundle() error = %v, want ErrArtifactNotEmbedded", err)
