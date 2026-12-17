@@ -100,6 +100,28 @@ func TestVerify(t *testing.T) {
 	}
 }
 
+func TestValidate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		descriptor *typesv1.Descriptor
+		wantErr    error
+	}{
+		{name: "embedded", descriptor: &typesv1.Descriptor{Digest: sha256D, Data: payload}},
+		{name: "linked", descriptor: &typesv1.Descriptor{Digest: sha256D, Urls: link}},
+		{name: "embedded data that does not hash to the digest", descriptor: &typesv1.Descriptor{Digest: sha256D, Data: []byte("tampered")}},
+		{name: "linked, without a digest", descriptor: &typesv1.Descriptor{Urls: link}, wantErr: ErrUnsupportedDigest},
+		{name: "linked, with an unsupported digest", descriptor: &typesv1.Descriptor{Digest: "md5:abc", Urls: link}, wantErr: ErrUnsupportedDigest},
+		{name: "no payload", descriptor: &typesv1.Descriptor{Digest: sha256D}, wantErr: ErrNoPayload},
+		{name: "no descriptor", wantErr: ErrNoPayload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := Validate(tc.descriptor); !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) {
+				t.Errorf("Validate() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestPayload(t *testing.T) {
 	document, err := structpb.NewStruct(map[string]any{"specVersion": "1.0", "entries": []any{}})
 	if err != nil {
@@ -116,11 +138,12 @@ func TestPayload(t *testing.T) {
 	}{
 		{name: "embedded data", descriptor: &typesv1.Descriptor{Digest: sha256D, Size: size, Data: payload}, want: string(payload)},
 		{name: "embedded and linked", descriptor: &typesv1.Descriptor{Digest: sha256D, Size: size, Data: payload, Urls: link}, want: string(payload)},
-		{name: "json, encoded and not verified", descriptor: &typesv1.Descriptor{Digest: sha256D, Json: document, Urls: link}, want: `{"entries":[],"specVersion":"1.0"}`},
-		{name: "data that does not hash to the digest", descriptor: &typesv1.Descriptor{Digest: sha256D, Data: []byte("tampered")}, wantErr: ErrDigestMismatch},
-		{name: "data that does not match the size", descriptor: &typesv1.Descriptor{Digest: sha256D, Size: 1, Data: payload}, wantErr: ErrSizeMismatch},
+		{name: "json, encoded", descriptor: &typesv1.Descriptor{Digest: sha256D, Json: document, Urls: link}, want: `{"entries":[],"specVersion":"1.0"}`},
+		{name: "data is not checked against the digest", descriptor: &typesv1.Descriptor{Digest: sha256D, Data: []byte("tampered")}, want: "tampered"},
+		{name: "data is not checked against the size", descriptor: &typesv1.Descriptor{Digest: sha256D, Size: 1, Data: payload}, want: string(payload)},
 		{name: "data without a digest", descriptor: &typesv1.Descriptor{Data: payload}, wantErr: ErrUnsupportedDigest},
 		{name: "linked only", descriptor: &typesv1.Descriptor{Digest: sha256D, Size: size, Urls: link}, wantErr: ErrNotEmbedded},
+		{name: "linked only, without a digest", descriptor: &typesv1.Descriptor{Urls: link}, wantErr: ErrUnsupportedDigest},
 		{name: "no payload", descriptor: &typesv1.Descriptor{Digest: sha256D, Size: size}, wantErr: ErrNoPayload},
 		{name: "no descriptor", wantErr: ErrNoPayload},
 	} {
