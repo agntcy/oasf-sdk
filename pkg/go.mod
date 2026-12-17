@@ -12,6 +12,7 @@ require github.com/Masterminds/semver/v3 v3.4.0
 
 require (
 	github.com/nlpodyssey/cybertron v0.2.1
+	github.com/opencontainers/go-digest v1.0.0
 	go.yaml.in/yaml/v3 v3.0.4
 )
 
