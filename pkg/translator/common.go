@@ -4,12 +4,15 @@
 package translator
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 
+	typesv1 "buf.build/gen/go/agntcy/oasf/protocolbuffers/go/agntcy/oasf/types/v1"
 	"github.com/Masterminds/semver/v3"
+	"github.com/agntcy/oasf-sdk/pkg/descriptor"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -34,6 +37,27 @@ const (
 	OASFMajorVersion     = 1
 	DefaultSchemaVersion = "1.0.0"
 )
+
+// artifactOnlySince is the first schema version, prereleases such as "1.2.0-dev"
+// included, in which a module's payload lives only in module.artifact and
+// module.data only indexes it.
+var artifactOnlySince = semver.MustParse("1.2.0-0")
+
+// legacyPayloadInData reports whether a record whose module has no artifact may have its
+// payload read from module.data: only a record of a schema version before artifactOnlySince,
+// where module.data held it. From artifactOnlySince the payload is only in module.artifact.
+func legacyPayloadInData(record *structpb.Struct) bool {
+	version, err := semver.NewVersion(record.GetFields()["schema_version"].GetStringValue())
+
+	return err == nil && version.LessThan(artifactOnlySince)
+}
+
+// ErrArtifactNotEmbedded is returned, wrapped with the module name, when a module's
+// artifact links its payload (artifact.urls) without embedding it (artifact.data or
+// artifact.json). Resolve the link, check the bytes with descriptor.Verify, then call
+// again with them base64-encoded in artifact.data. Translators validate the artifact
+// but do not check its data against the digest. It is descriptor.ErrNotEmbedded.
+var ErrArtifactNotEmbedded = descriptor.ErrNotEmbedded
 
 // TranslatorOption is a function that configures translator options.
 type TranslatorOption func(*translatorOptions)
@@ -108,6 +132,12 @@ func resolveRecordVersion(sourceVersion, optionVersion string) string {
 	return defaultVersion
 }
 
+// resolveSchemaVersion returns the schema version to generate a record for: the one
+// set with WithVersion, which must be 1.x.x, or DefaultSchemaVersion.
+func resolveSchemaVersion(opts *translatorOptions) (*semver.Version, error) {
+	return validateMajorVersion(cmp.Or(opts.version, DefaultSchemaVersion))
+}
+
 // buildArtifactDescriptor creates an OCI-like artifact descriptor struct from raw bytes.
 // The payload is base64-encoded into the `data` field; `size` and `digest` are derived
 // from the raw bytes so they remain verifiable independently of any serialization choice.
@@ -126,54 +156,81 @@ func buildArtifactDescriptor(payload []byte, mediaType string) *structpb.Struct 
 	}
 }
 
-// artifactDataBytes returns the raw bytes stored in module.artifact.data (base64-decoded).
-// Returns nil if the artifact field is absent, empty, or the base64 encoding is invalid.
-func artifactDataBytes(moduleStruct *structpb.Struct) []byte {
-	encoded := moduleStruct.GetFields()["artifact"].GetStructValue().GetFields()["data"].GetStringValue()
-	if encoded == "" {
-		return nil
+// artifactDataBytes returns the module's artifact payload, embedded either base64-encoded
+// in module.artifact.data or as a JSON value in module.artifact.json (returned serialized),
+// and whether the module has an artifact at all.
+//
+// Only a module without an artifact (a legacy record) reports false; callers may then
+// fall back to module.data. When the module has an artifact, the payload comes only
+// from it, read with descriptor.Payload, which validates the artifact without checking
+// its data against the digest: an artifact that only links its payload (artifact.urls)
+// returns an error wrapping ErrArtifactNotEmbedded, and an invalid one an error wrapping
+// descriptor.ErrNoPayload or descriptor.ErrUnsupportedDigest.
+func artifactDataBytes(moduleStruct *structpb.Struct) ([]byte, bool, error) {
+	artifact := moduleStruct.GetFields()["artifact"].GetStructValue()
+	if artifact == nil {
+		return nil, false, nil
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	moduleName := moduleStruct.GetFields()["name"].GetStringValue()
+
+	desc, err := artifactDescriptor(artifact)
 	if err != nil {
-		return nil
+		return nil, true, fmt.Errorf("module %q: %w", moduleName, err)
 	}
 
-	return decoded
+	payload, err := descriptor.Payload(desc)
+	if err != nil {
+		return nil, true, fmt.Errorf("module %q: %w", moduleName, err)
+	}
+
+	return payload, true, nil
 }
 
-// structFromArtifactData decodes the base64-encoded JSON stored in module.artifact.data
-// and returns it as a structpb.Struct. Returns nil if the artifact is absent or invalid.
-func structFromArtifactData(moduleStruct *structpb.Struct) *structpb.Struct {
-	raw := artifactDataBytes(moduleStruct)
-	if raw == nil {
-		return nil
-	}
-
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil
-	}
-
-	s, err := structpb.NewStruct(m)
+// artifactDescriptor reads a module.artifact struct as an OASF descriptor.
+func artifactDescriptor(artifact *structpb.Struct) (*typesv1.Descriptor, error) {
+	raw, err := protojson.Marshal(artifact)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("failed to encode artifact: %w", err)
 	}
 
-	return s
+	desc := &typesv1.Descriptor{}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, desc); err != nil {
+		return nil, fmt.Errorf("invalid artifact: %w", err)
+	}
+
+	return desc, nil
 }
 
-// validateMajorVersion checks if the version string has the supported major version or not.
-func validateMajorVersion(versionStr string) error {
+// structFromArtifactData decodes the module's artifact payload, which must be a JSON object.
+// It reports whether the module has an artifact and returns errors as artifactDataBytes does.
+func structFromArtifactData(moduleStruct *structpb.Struct) (*structpb.Struct, bool, error) {
+	raw, hasArtifact, err := artifactDataBytes(moduleStruct)
+	if err != nil || !hasArtifact {
+		return nil, hasArtifact, err
+	}
+
+	s := &structpb.Struct{}
+	if err := protojson.Unmarshal(raw, s); err != nil {
+		moduleName := moduleStruct.GetFields()["name"].GetStringValue()
+
+		return nil, true, fmt.Errorf("module %q: artifact payload is not a JSON object: %w", moduleName, err)
+	}
+
+	return s, true, nil
+}
+
+// validateMajorVersion parses the version string and checks that it has the supported major version.
+func validateMajorVersion(versionStr string) (*semver.Version, error) {
 	version, err := semver.NewVersion(versionStr)
 	if err != nil {
-		return fmt.Errorf("failed to parse schema version %s: %w", versionStr, err)
+		return nil, fmt.Errorf("failed to parse schema version %s: %w", versionStr, err)
 	}
 
 	major := version.Major()
 	if major != OASFMajorVersion {
-		return fmt.Errorf("unsupported schema version: %s (major version %d not supported, only version 1.x.x is supported for record generation)", versionStr, major)
+		return nil, fmt.Errorf("unsupported schema version: %s (major version %d not supported, only version 1.x.x is supported for record generation)", versionStr, major)
 	}
 
-	return nil
+	return version, nil
 }

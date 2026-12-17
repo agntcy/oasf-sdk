@@ -7,15 +7,18 @@ import (
 	"maps"
 	"testing"
 
+	recordutil "github.com/agntcy/oasf-sdk/pkg/record"
 	"github.com/agntcy/oasf-sdk/pkg/translator"
 	"google.golang.org/protobuf/types/known/structpb"
 )
+
+const testServerName = "io.github.example/my-server"
 
 func minimalMCPInput(t *testing.T, extras map[string]any) *structpb.Struct {
 	t.Helper()
 
 	server := map[string]any{
-		"name":        "io.github.example/my-server",
+		"name":        testServerName,
 		"description": "A test MCP server",
 		"version":     "1.0.0",
 		"packages": []any{
@@ -48,7 +51,7 @@ func TestMCPToRecord_BasicFields(t *testing.T) {
 
 	fields := record.GetFields()
 
-	if fields["name"].GetStringValue() != "io.github.example/my-server" {
+	if fields["name"].GetStringValue() != testServerName {
 		t.Errorf("unexpected name: %q", fields["name"].GetStringValue())
 	}
 
@@ -157,45 +160,6 @@ func TestMCPToRecord_ContainsMCPModule(t *testing.T) {
 	if !found {
 		t.Errorf("expected module %q in record", translator.MCPModuleName)
 	}
-}
-
-func TestMCPToRecord_ModuleHasArtifact(t *testing.T) {
-	record, err := translator.MCPToRecord(minimalMCPInput(t, nil))
-	if err != nil {
-		t.Fatalf("MCPToRecord() error: %v", err)
-	}
-
-	for _, mod := range record.GetFields()["modules"].GetListValue().GetValues() {
-		ms := mod.GetStructValue()
-		if ms.GetFields()["name"].GetStringValue() != translator.MCPModuleName {
-			continue
-		}
-
-		artifact := ms.GetFields()["artifact"].GetStructValue()
-		if artifact == nil {
-			t.Fatal("expected artifact in MCP module")
-		}
-
-		if artifact.GetFields()["media_type"].GetStringValue() != "application/json" {
-			t.Errorf("expected artifact media_type 'application/json', got %q", artifact.GetFields()["media_type"].GetStringValue())
-		}
-
-		if artifact.GetFields()["data"].GetStringValue() == "" {
-			t.Error("expected non-empty artifact data")
-		}
-
-		if artifact.GetFields()["digest"].GetStringValue() == "" {
-			t.Error("expected non-empty artifact digest")
-		}
-
-		if artifact.GetFields()["size"].GetNumberValue() == 0 {
-			t.Error("expected non-zero artifact size")
-		}
-
-		return
-	}
-
-	t.Errorf("MCP module not found in record")
 }
 
 func TestMCPToRecord_RepositoryLocator(t *testing.T) {
@@ -460,5 +424,209 @@ func TestRecordToGHCopilot_InvalidModuleData(t *testing.T) {
 	_, err = translator.RecordToGHCopilot(record)
 	if err == nil {
 		t.Error("expected error for invalid MCP module data format")
+	}
+}
+
+// --- Schema version paths ---
+
+func TestMCPToRecord_SchemaVersions(t *testing.T) {
+	tests := []struct {
+		name        string
+		version     string // passed with WithVersion when set
+		wantMCPData bool
+	}{
+		{name: "default version keeps mcp_data", wantMCPData: true},
+		{name: "1.0.0 keeps mcp_data", version: "1.0.0", wantMCPData: true},
+		{name: "1.1.0 keeps mcp_data", version: "1.1.0", wantMCPData: true},
+		{name: "1.2.0-dev prerelease drops mcp_data", version: "1.2.0-dev"},
+		{name: "1.2.0 drops mcp_data", version: "1.2.0"},
+		{name: "1.3.0 drops mcp_data", version: "1.3.0"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := minimalMCPInput(t, map[string]any{
+				"$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+			})
+
+			var opts []translator.TranslatorOption
+			if tt.version != "" {
+				opts = append(opts, translator.WithVersion(tt.version))
+			}
+
+			record, err := translator.MCPToRecord(input, opts...)
+			if err != nil {
+				t.Fatalf("MCPToRecord() error: %v", err)
+			}
+
+			_, module := recordutil.GetModule(record, translator.MCPModuleName)
+			data := module.GetFields()["data"].GetStructValue()
+
+			if _, got := data.GetFields()["mcp_data"]; got != tt.wantMCPData {
+				t.Errorf("mcp_data present = %v, want %v", got, tt.wantMCPData)
+			}
+
+			// The index stays on both paths.
+			if got := data.GetFields()["name"].GetStringValue(); got != testServerName {
+				t.Errorf("data name = %q", got)
+			}
+
+			if len(data.GetFields()["connections"].GetListValue().GetValues()) == 0 {
+				t.Error("expected connections in module data")
+			}
+
+			// Before 1.2.0 the artifact is the server.json without $schema, as application/json; from
+			// 1.2.0 it is the server.json exactly as given, $schema included, as AI Catalog's server.json type.
+			server, mediaType := input.GetFields()["server"].GetStructValue().AsMap(), translator.MCPCatalogMediaType
+			if tt.wantMCPData {
+				delete(server, "$schema")
+
+				mediaType = testJSONMediaType
+			}
+
+			assertJSONArtifact(t, module.GetFields()["artifact"].GetStructValue(), mediaType, server)
+
+			// RecordToGHCopilot reads only the index, so it works on both paths.
+			config, err := translator.RecordToGHCopilot(record)
+			if err != nil {
+				t.Fatalf("RecordToGHCopilot() error: %v", err)
+			}
+
+			if len(config.Servers) != 1 {
+				t.Errorf("expected one server, got %v", config.Servers)
+			}
+		})
+	}
+}
+
+// An MCP Server Card shares a server.json's fields; its $schema tells it apart, and AI Catalog types it apart.
+func TestMCPToRecord_ServerCardMediaType(t *testing.T) {
+	input := minimalMCPInput(t, map[string]any{
+		"$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+	})
+
+	record, err := translator.MCPToRecord(input, translator.WithVersion("1.2.0"))
+	if err != nil {
+		t.Fatalf("MCPToRecord() error: %v", err)
+	}
+
+	_, module := recordutil.GetModule(record, translator.MCPModuleName)
+	assertJSONArtifact(t, module.GetFields()["artifact"].GetStructValue(), "application/mcp-server-card+json",
+		input.GetFields()["server"].GetStructValue().AsMap())
+}
+
+// --- Module data index (1.2.0+) ---
+
+func TestMCPToRecord_ModuleDataConnections(t *testing.T) {
+	stdioPkg := map[string]any{
+		"registryType": "npm", "identifier": "@example/my-server", "version": "1.0.0",
+		"transport":            map[string]any{"type": "stdio"},
+		"environmentVariables": []any{map[string]any{"name": "API_KEY", "description": "key"}},
+	}
+	tests := []struct {
+		name      string
+		server    map[string]any
+		wantTypes []string
+		wantURLs  []string
+	}{
+		{
+			name:      "stdio only",
+			server:    map[string]any{"packages": []any{stdioPkg}},
+			wantTypes: []string{"stdio"},
+		},
+		{
+			name: "remote streamable-http and sse",
+			server: map[string]any{"remotes": []any{
+				map[string]any{"type": "streamable-http", "url": "https://example.com/mcp"},
+				map[string]any{"type": "sse", "url": "https://example.com/sse"},
+			}},
+			wantTypes: []string{"streamable-http", "sse"},
+			wantURLs:  []string{"https://example.com/mcp", "https://example.com/sse"},
+		},
+		{
+			name: "mixed",
+			server: map[string]any{
+				"packages": []any{stdioPkg},
+				"remotes":  []any{map[string]any{"type": "streamable-http", "url": "https://example.com/mcp"}},
+			},
+			wantTypes: []string{"stdio", "streamable-http"},
+			wantURLs:  []string{"", "https://example.com/mcp"},
+		},
+	}
+
+	for _, tt := range tests {
+		for _, version := range []string{"1.1.0", "1.2.0-dev", "1.2.0"} {
+			t.Run(tt.name+"/"+version, func(t *testing.T) {
+				data := mcpModuleData(t, tt.server, version)
+				assertConnections(t, data["connections"].GetListValue().GetValues(), tt.wantTypes, tt.wantURLs)
+
+				if data["name"].GetStringValue() != testServerName {
+					t.Errorf("name = %v", data["name"])
+				}
+
+				_, hasDesc := data["description"]
+				_, hasMCPData := data["mcp_data"]
+
+				if version == "1.1.0" {
+					if !hasDesc || !hasMCPData {
+						t.Errorf("1.1.0 must keep description and mcp_data")
+					}
+
+					return
+				}
+
+				if len(data) != 2 {
+					t.Errorf("1.2.0+ data must be exactly {name, connections}, got %v", data)
+				}
+			})
+		}
+	}
+}
+
+// mcpModuleData translates a test server with the given extra fields at a schema version
+// and returns the MCP module's data fields.
+func mcpModuleData(t *testing.T, extra map[string]any, version string) map[string]*structpb.Value {
+	t.Helper()
+
+	server := map[string]any{"name": testServerName, "description": "A test MCP server", "version": "1.0.0"}
+	maps.Copy(server, extra)
+
+	input, err := structpb.NewStruct(map[string]any{"server": server})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	record, err := translator.MCPToRecord(input, translator.WithVersion(version))
+	if err != nil {
+		t.Fatalf("MCPToRecord() error: %v", err)
+	}
+
+	_, module := recordutil.GetModule(record, translator.MCPModuleName)
+
+	return module.GetFields()["data"].GetStructValue().GetFields()
+}
+
+// assertConnections checks each connection's type, and a stdio connection's command,
+// args and env_vars or a remote connection's url.
+func assertConnections(t *testing.T, conns []*structpb.Value, wantTypes, wantURLs []string) {
+	t.Helper()
+
+	if len(conns) != len(wantTypes) {
+		t.Fatalf("got %d connections, want %d", len(conns), len(wantTypes))
+	}
+
+	for i, c := range conns {
+		f := c.GetStructValue().GetFields()
+		if got := f["type"].GetStringValue(); got != wantTypes[i] {
+			t.Errorf("conn %d type = %q, want %q", i, got, wantTypes[i])
+		}
+
+		if wantTypes[i] == "stdio" {
+			if f["command"].GetStringValue() == "" || f["args"] == nil || f["env_vars"] == nil {
+				t.Errorf("conn %d: stdio needs command, args, env_vars: %v", i, f)
+			}
+		} else if got := f["url"].GetStringValue(); got != wantURLs[i] {
+			t.Errorf("conn %d url = %q, want %q", i, got, wantURLs[i])
+		}
 	}
 }

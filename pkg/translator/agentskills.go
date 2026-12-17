@@ -33,9 +33,14 @@ const (
 // RecordToSkillMarkdown returns the full SKILL.md content for a record containing
 // the agentskills module (name: "core/language_model/agentskills").
 //
-// If the module has an artifact with base64-encoded data, the original SKILL.md
-// (including its body) is decoded and returned directly. Otherwise the SKILL.md
-// is reconstructed from the stored manifest (frontmatter only, no body).
+// If the module has an artifact, the SKILL.md comes only from it: the original SKILL.md
+// (including its body) is decoded from artifact.data and returned directly. An artifact
+// that only links the SKILL.md (artifact.urls) returns an error wrapping
+// ErrArtifactNotEmbedded; resolve the link, check the bytes with descriptor.Verify, and call
+// again with artifact.data set.
+// Only a record before schema 1.2.0 whose module has no artifact gets a SKILL.md
+// reconstructed from the stored manifest (frontmatter only, no body). From 1.2.0 a
+// module without an artifact returns an error.
 func RecordToSkillMarkdown(record *structpb.Struct) (string, error) {
 	if record == nil {
 		return "", errors.New("record is nil")
@@ -51,9 +56,18 @@ func RecordToSkillMarkdown(record *structpb.Struct) (string, error) {
 		return "", fmt.Errorf("record artifact is %q; SKILL.md cannot be extracted directly from a bundle archive", mediaType)
 	}
 
-	// Prefer returning the full original SKILL.md from the artifact when available.
-	if raw := artifactDataBytes(moduleStruct); raw != nil {
+	// When the module has an artifact, return the full original SKILL.md from it, never a rebuilt one.
+	raw, hasArtifact, err := artifactDataBytes(moduleStruct)
+	if err != nil {
+		return "", err
+	}
+
+	if hasArtifact {
 		return string(raw), nil
+	}
+
+	if !legacyPayloadInData(record) {
+		return "", errors.New("agentskills module has no artifact: from schema 1.2.0 the SKILL.md is only in module.artifact")
 	}
 
 	moduleData := moduleStruct.GetFields()["data"].GetStructValue()
@@ -62,7 +76,7 @@ func RecordToSkillMarkdown(record *structpb.Struct) (string, error) {
 }
 
 // buildSkillMarkdownFromManifest reconstructs a SKILL.md frontmatter string from the
-// skill_manifest stored in the agentskills module data. Used as fallback when no artifact is present.
+// skill_manifest stored in the agentskills module data. Used as fallback only when no artifact is present.
 func buildSkillMarkdownFromManifest(moduleData *structpb.Struct) (string, error) {
 	manifestField := moduleData.GetFields()["skill_manifest"]
 	if manifestField == nil {
@@ -147,10 +161,10 @@ func SkillMarkdownToRecord(skillData *structpb.Struct, opts ...TranslatorOption)
 		return nil, err
 	}
 
-	return skillToRecord(content, []byte(content), agentSkillsMediaType, nil, opts...)
+	return skillToRecord(content, []byte(content), agentSkillsMediaType, opts...)
 }
 
-func skillToRecord(content string, artifactPayload []byte, artifactMediaType string, archiveEntries []archiveEntry, opts ...TranslatorOption) (*structpb.Struct, error) {
+func skillToRecord(content string, artifactPayload []byte, artifactMediaType string, opts ...TranslatorOption) (*structpb.Struct, error) {
 	parsed, err := parseSkillMarkdownContent(content)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse SKILL.md content: %w", err)
@@ -173,24 +187,15 @@ func skillToRecord(content string, artifactPayload []byte, artifactMediaType str
 	manifestFields := buildManifestFields(parsed, recordVersion)
 	moduleDataFields := buildModuleDataFields(manifestFields)
 
-	if len(archiveEntries) > 0 {
-		moduleDataFields["artifacts"] = buildArtifactsListValue(archiveEntries)
-	}
-
 	artifactStruct := buildArtifactDescriptor(artifactPayload, artifactMediaType)
 	agentSkillsModule := buildAgentSkillsModule(moduleDataFields, artifactStruct)
 
-	targetVersion := DefaultSchemaVersion
-
-	if options.version != "" {
-		if err := validateMajorVersion(options.version); err != nil {
-			return nil, err
-		}
-
-		targetVersion = options.version
+	schemaVersion, err := resolveSchemaVersion(options)
+	if err != nil {
+		return nil, err
 	}
 
-	return buildRecord(parsed.name, parsed.description, targetVersion, recordVersion, authors, agentSkillsModule), nil
+	return buildRecord(parsed.name, parsed.description, schemaVersion.Original(), recordVersion, authors, agentSkillsModule), nil
 }
 
 func authorsToValues(authors []string) []*structpb.Value {
