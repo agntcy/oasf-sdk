@@ -7,7 +7,10 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 
 	typesv1 "buf.build/gen/go/agntcy/oasf/protocolbuffers/go/agntcy/oasf/types/v1"
 	"github.com/Masterminds/semver/v3"
@@ -67,7 +70,12 @@ type translatorOptions struct {
 	version       string
 	recordVersion string
 	authors       []string
+	artifactBytes []byte
 }
+
+// ErrArtifactBytesMismatch is returned when the bytes given with WithArtifactBytes are
+// not JSON that decodes to the card or server being translated.
+var ErrArtifactBytesMismatch = errors.New("artifact bytes do not match the translated input")
 
 // WithVersion sets the schema version to use for translation.
 // If not provided, the default version "1.0.0" will be used.
@@ -89,6 +97,41 @@ func WithAuthors(authors []string) TranslatorOption {
 	return func(opts *translatorOptions) {
 		opts.authors = append([]string{}, authors...)
 	}
+}
+
+// WithArtifactBytes embeds raw, the JSON the input was parsed from, as the module
+// artifact instead of an encoding of the parsed value, so the artifact's digest and size
+// are those of the published bytes. A2AToRecord uses it for the card and MCPToRecord for
+// the server object (not the {"server": ...} wrapper). raw must decode to that same
+// value, or they return an error wrapping ErrArtifactBytesMismatch.
+func WithArtifactBytes(raw []byte) TranslatorOption {
+	return func(opts *translatorOptions) {
+		opts.artifactBytes = raw
+	}
+}
+
+// artifactPayload returns the bytes a module artifact embeds for value: raw when it is
+// given and decodes to value, or else value encoded with encoding/json.
+func artifactPayload(value *structpb.Struct, raw []byte) ([]byte, error) {
+	if raw == nil {
+		payload, err := json.Marshal(value.AsMap())
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode artifact: %w", err)
+		}
+
+		return payload, nil
+	}
+
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrArtifactBytesMismatch, err)
+	}
+
+	if !reflect.DeepEqual(decoded, any(value.AsMap())) {
+		return nil, ErrArtifactBytesMismatch
+	}
+
+	return raw, nil
 }
 
 func nonEmptyAuthors(authors []string) []string {

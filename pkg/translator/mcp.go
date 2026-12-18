@@ -4,7 +4,6 @@
 package translator
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -834,9 +833,14 @@ func MCPToRecord(mcpData *structpb.Struct, opts ...TranslatorOption) (*structpb.
 		artifactSource, artifactMediaType = mcpServerStruct, mcpArtifactMediaType(mcpServerStruct)
 	}
 
-	rawMCP, err := json.Marshal(artifactSource.AsMap())
+	// Bytes the caller read the server from are embedded as given, $schema included.
+	if options.artifactBytes != nil {
+		artifactSource = mcpServerStruct
+	}
+
+	rawMCP, err := artifactPayload(artifactSource, options.artifactBytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal MCP server.json: %w", err)
+		return nil, fmt.Errorf("MCP server artifact: %w", err)
 	}
 
 	mcpModuleFields["artifact"] = structpb.NewStructValue(buildArtifactDescriptor(rawMCP, artifactMediaType))
