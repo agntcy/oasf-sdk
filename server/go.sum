@@ -1,5 +1,5 @@
-buf.build/gen/go/agntcy/oasf-sdk/grpc/go v1.6.2-20260702111013-9662f012527d.1 h1:7TnS4YsP3bg2ftHn06ZNsz05XAT/AI7JvrbsYUrRU1E=
-buf.build/gen/go/agntcy/oasf-sdk/grpc/go v1.6.2-20260702111013-9662f012527d.1/go.mod h1:BNBRMwEGJVWzEWEvaO9KfcncqjjGPn4+OUPi6XYfHNA=
+buf.build/gen/go/agntcy/oasf-sdk/grpc/go v1.6.2-20261126120152-485fe04ba76e.1 h1:9xekYrF/PlphhhGluyS2F0GCtUOl9gGs6qraR5lf2/Y=
+buf.build/gen/go/agntcy/oasf-sdk/grpc/go v1.6.2-20261126120152-485fe04ba76e.1/go.mod h1:Gb4huPTTb3mRn7jhhH7meiFTH46gGRU1LuBQqYeUrRk=
 buf.build/gen/go/agntcy/oasf-sdk/protocolbuffers/go v1.36.12-20261126120152-485fe04ba76e.2 h1:nW/vtNPNJ3AGutHbfheVuXre4agZ2d3jM4qXEVBNk7A=
 buf.build/gen/go/agntcy/oasf-sdk/protocolbuffers/go v1.36.12-20261126120152-485fe04ba76e.2/go.mod h1:OKrypRTN8TPQY+X9elmC8r4XIo+5jZbfVEo2O1zm3FY=
 buf.build/gen/go/agntcy/oasf/protocolbuffers/go v1.36.12-20261211141809-7c1dded1dcd7.2 h1:I0p0CyTpYPiTPwSV86l8UNcKnoG1aN9bwW5ZiRsOFBI=
