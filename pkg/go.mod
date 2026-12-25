@@ -3,7 +3,7 @@ module github.com/agntcy/oasf-sdk/pkg
 go 1.26.12
 
 require (
-	buf.build/gen/go/agntcy/oasf-sdk/protocolbuffers/go v1.36.12-20261126120152-485fe04ba76e.2
+	buf.build/gen/go/agntcy/oasf-sdk/protocolbuffers/go v1.36.12-20261218163345-397dd5927399.2
 	buf.build/gen/go/agntcy/oasf/protocolbuffers/go v1.36.12-20261211141809-7c1dded1dcd7.2
 	google.golang.org/protobuf v1.36.12
 )
