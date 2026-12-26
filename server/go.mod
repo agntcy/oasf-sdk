@@ -3,7 +3,7 @@ module github.com/agntcy/oasf-sdk/server
 go 1.26.12
 
 require (
-	buf.build/gen/go/agntcy/oasf-sdk/grpc/go v1.6.2-20261126120152-485fe04ba76e.1
+	buf.build/gen/go/agntcy/oasf-sdk/grpc/go v1.6.2-20261218163345-397dd5927399.1
 	buf.build/gen/go/agntcy/oasf-sdk/protocolbuffers/go v1.36.12-20261126120152-485fe04ba76e.2
 	github.com/agntcy/oasf-sdk/pkg v1.4.0
 	github.com/mitchellh/mapstructure v1.5.1-0.20231216201459-8508981c8b6c
